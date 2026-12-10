@@ -1,4 +1,4 @@
-"""실시간 추론 파이프라인: raw16 -> [선택: real-NUC] -> NePFNet
+"""실시간 추론 파이프라인: raw16 -> [선택: real-NUC] -> NePFNet / NePFNet-RT
 (single forward pass) -> [선택: 렌즈 왜곡 보정].
 
 모델 입력은 왜곡된 원래 픽셀 격자 그대로이며, 왜곡 보정은 모델 출력에만 적용한다.
@@ -18,10 +18,12 @@ from data_io import (  # noqa: E402
     build_undistort_remap, cam_distortion, cam_intrinsics_matrix, load_camchain, normalize_16bit_to_unit,
 )
 from model import Restormer_PPFN  # noqa: E402
+from model_rt import NePFNetRT, VARIANTS  # noqa: E402
 from ckpt_crypto import load_checkpoint  # noqa: E402
 
 _PROMPTS_DIR = os.path.join(_HERE, '..', 'prompts')
 _CKPT_DIR = os.path.join(_HERE, '..', 'checkpoints')
+CKPTS = {'nepfnet': 'nepfnet.pth.enc', 'rt-m': 'nepfnet_rt_m.pth.enc', 'rt-s': 'nepfnet_rt_s.pth.enc'}
 
 
 class RealtimeRestorer:
@@ -36,13 +38,20 @@ class RealtimeRestorer:
     적용한다. 둘 다 선택 사항이고 서로 독립적이다.
     """
 
-    def __init__(self, ckpt_path, device='cuda', dim=24, num_blocks=(2, 3, 3, 4), num_refinement_blocks=2,
-                 prompts_dir=None, camchain_path=None, cam_name='cam1', nuc_gain=None, nuc_offset=None):
+    def __init__(self, ckpt_path=None, device='cuda', model='nepfnet', dim=24, num_blocks=(2, 3, 3, 4),
+                 num_refinement_blocks=2, prompts_dir=None, camchain_path=None, cam_name='cam1', nuc_gain=None,
+                 nuc_offset=None):
+        """model: 'nepfnet' (Restormer + prompts) or 'rt-m' / 'rt-s' (NePFNet-RT, conv-only, for Jetson)."""
         self.device = device
-        self.model = Restormer_PPFN(
-            inp_channels=1, out_channels=1, dim=dim, num_blocks=list(num_blocks),
-            num_refinement_blocks=num_refinement_blocks, heads=[1, 2, 4, 8], ffn_expansion_factor=2.66,
-        ).to(device)
+        self.rt = model.startswith('rt')
+        ckpt_path = ckpt_path or os.path.join(_CKPT_DIR, CKPTS[model])
+        if self.rt:
+            self.model = NePFNetRT(**VARIANTS[model[-1].upper()]).to(device)
+        else:
+            self.model = Restormer_PPFN(
+                inp_channels=1, out_channels=1, dim=dim, num_blocks=list(num_blocks),
+                num_refinement_blocks=num_refinement_blocks, heads=[1, 2, 4, 8], ffn_expansion_factor=2.66,
+            ).to(device)
         self.model.load_state_dict(load_checkpoint(ckpt_path, map_location=device))
         self.model.eval()
 
@@ -77,7 +86,7 @@ class RealtimeRestorer:
     @torch.no_grad()
     def _run_model(self, x01):
         x = torch.from_numpy(x01.astype(np.float32)).unsqueeze(0).unsqueeze(0).to(self.device)
-        out = self.model([x, self.tp_noise, self.mp_composited]).clamp(0, 1)
+        out = (self.model(x) if self.rt else self.model([x, self.tp_noise, self.mp_composited])).clamp(0, 1)
         return out[0, 0].cpu().numpy()
 
     def restore_frame(self, raw16):
@@ -103,7 +112,8 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description='16-bit raw 프레임 한 장을 복원해서 저장한다.')
     p.add_argument('input', help='16-bit grayscale 이미지 경로')
     p.add_argument('output', help='복원 결과(8-bit PNG) 저장 경로')
-    p.add_argument('--ckpt', default=os.path.join(_CKPT_DIR, 'nepfnet.pth.enc'))
+    p.add_argument('--model', default='nepfnet', choices=sorted(CKPTS), help='nepfnet | rt-m | rt-s')
+    p.add_argument('--ckpt', default=None, help='default: checkpoints/<model checkpoint>')
     p.add_argument('--camchain', default=None, help='(선택) 렌즈 왜곡보정용 camchain.yaml')
     p.add_argument('--nuc-h5', default=None, help='(선택) 2-point NUC 캘리브레이션 h5 (gain/offset)')
     args = p.parse_args()
@@ -113,7 +123,8 @@ if __name__ == '__main__':
         raise SystemExit(f'{args.input} did not load as a 16-bit image (got {None if raw16 is None else raw16.dtype})')
 
     nuc_gain, nuc_offset = (RealtimeRestorer.load_nuc(args.nuc_h5) if args.nuc_h5 else (None, None))
-    restorer = RealtimeRestorer(args.ckpt, camchain_path=args.camchain, nuc_gain=nuc_gain, nuc_offset=nuc_offset)
+    restorer = RealtimeRestorer(args.ckpt, model=args.model, camchain_path=args.camchain, nuc_gain=nuc_gain,
+                                nuc_offset=nuc_offset)
     out01 = restorer.restore_frame(raw16)
     cv2.imwrite(args.output, (np.clip(out01, 0, 1) * 255).astype(np.uint8))
     print(f'wrote {args.output}')
